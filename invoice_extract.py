@@ -5,12 +5,13 @@ Invoices are non-standard, so we let the model do the *reading* — but only the
 reading. It returns values against a FIXED schema (verbatim, null where absent,
 never invented). All arithmetic happens later in compute.py.
 
-Token efficiency: we send the *text* of just the first couple of pages (the data
-lives there; the rest is T&C boilerplate). That drops each request from several
-thousand tokens to a few hundred, so a whole client's invoices go through in one
-run without tripping rate limits. If a bill is a scan with no text layer, we fall
-back to sending those pages as a (trimmed) PDF. Rate-limit errors are retried
-with backoff.
+Token efficiency: we send the invoice's *text* rather than the PDF image, which
+is far cheaper (a whole bill is ~1-2k tokens vs several thousand as an image),
+so a client's invoices go through in one run without tripping rate limits. We
+send the FULL text (rates can appear on later pages for some suppliers — never
+assume they're near the front), capped only to bound a pathological long PDF.
+If a bill is a scan with no text layer, we fall back to sending the PDF pages,
+and rate-limit errors are retried with backoff.
 """
 
 import base64
@@ -29,7 +30,9 @@ except ImportError:                     # pragma: no cover
 # Haiku: cheaper and a higher tokens-per-minute limit than Sonnet, and plenty
 # accurate for structured invoice reading. Override in the app sidebar if needed.
 MODEL = "claude-haiku-4-5-20251001"
-MAX_PAGES = 2                           # invoice data is on the first pages
+
+MAX_TEXT_CHARS = 20000    # ~5k tokens; a bound for pathological long PDFs, not a page cap
+MAX_PDF_PAGES = 8         # only used for the scan fallback (no text layer)
 
 FIELDS = [
     "mpan", "supplier", "tariff_name", "period_start", "period_end", "days",
@@ -51,6 +54,8 @@ PROMPT = (
     + json.dumps(FIELDS)
     + "\n\nNotes:\n"
     "- mpan: the 13-digit supply number (the bottom row of the S-number block).\n"
+    "- The unit rates may appear anywhere in the invoice, including later pages — "
+    "read the whole thing.\n"
     "- day/night: if the bill has a single unit rate, put it in single_kwh / "
     "single_rate_p and leave day/night null.\n"
     "- standing_p_day: the fixed standing charge in pence per day.\n"
@@ -60,22 +65,26 @@ PROMPT = (
 )
 
 
-def _first_pages_text(pdf_bytes, max_pages=MAX_PAGES):
+def _invoice_text(pdf_bytes):
+    """Full text of every page (rates can be anywhere), capped for safety."""
     if pypdf is None:
         return ""
     try:
         r = pypdf.PdfReader(io.BytesIO(pdf_bytes))
-        return "\n".join((p.extract_text() or "") for p in r.pages[:max_pages]).strip()
+        text = "\n".join((p.extract_text() or "") for p in r.pages).strip()
+        return text[:MAX_TEXT_CHARS]
     except Exception:
         return ""
 
 
-def _first_pages_pdf(pdf_bytes, max_pages=MAX_PAGES):
-    """Trim to the first pages so even the scan fallback stays cheap."""
+def _trimmed_pdf(pdf_bytes, max_pages=MAX_PDF_PAGES):
+    """Scan fallback: trim to the first N pages so images don't blow the budget."""
     if pypdf is None:
         return pdf_bytes
     try:
         r = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        if len(r.pages) <= max_pages:
+            return pdf_bytes
         w = pypdf.PdfWriter()
         for p in r.pages[:max_pages]:
             w.add_page(p)
@@ -111,6 +120,8 @@ def _plausible(inv):
     rng("ccl_p_kwh", 0, 3, "p")
     if not inv.get("mpan"):
         w.append("no MPAN found — this row won't match a site")
+    if inv.get("day_rate_p") is None and inv.get("single_rate_p") is None:
+        w.append("no unit rate found — check the invoice / raise MAX_TEXT_CHARS")
     return w
 
 
@@ -118,11 +129,11 @@ def extract_invoice(pdf_bytes, api_key, model=MODEL, filename=""):
     """Send one invoice to Claude (as text where possible), return (data, warnings)."""
     client = anthropic.Anthropic(api_key=api_key)
 
-    text = _first_pages_text(pdf_bytes)
+    text = _invoice_text(pdf_bytes)
     if len(text) >= 200:                                   # has a real text layer
         content = [{"type": "text", "text": PROMPT + "\n\nINVOICE TEXT:\n" + text}]
     else:                                                   # scan — send trimmed PDF
-        b64 = base64.standard_b64encode(_first_pages_pdf(pdf_bytes)).decode("ascii")
+        b64 = base64.standard_b64encode(_trimmed_pdf(pdf_bytes)).decode("ascii")
         content = [
             {"type": "document",
              "source": {"type": "base64", "media_type": "application/pdf", "data": b64}},
