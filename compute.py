@@ -151,7 +151,29 @@ def build_savings(portfolio, invoices_by_mpan, commodity):
     return rows
 
 
-def build_rye_data(client, df_portfolio, invoices_by_mpan, market):
+def parse_profiles(df):
+    """portfolio_profiles.csv -> {site_id: [{hhmm, kwh, band} x48]} sorted by slot.
+    The band travels with the data (set from the modeller's DUoS windows), so the
+    dashboard never needs to know any rate rules itself."""
+    if df is None:
+        return {}
+    prof = {}
+    for _, r in df.iterrows():
+        sid = str(r.get("site_id", "") or "").strip()
+        if not sid or sid.lower() == "nan":
+            continue
+        prof.setdefault(sid, []).append({
+            "slot": int(_num(r.get("slot"), 0) or 0),
+            "hhmm": str(r.get("hhmm", "")),
+            "kwh": _num(r.get("avg_weekday_kwh"), 0) or 0,
+            "band": str(r.get("band", "") or "Green"),
+        })
+    for sid in prof:
+        prof[sid].sort(key=lambda x: x["slot"])
+    return prof
+
+
+def build_rye_data(client, df_portfolio, invoices_by_mpan, market, df_profiles=None):
     """Assemble the full data object injected into the dashboard template."""
     portfolio = parse_portfolio(df_portfolio)
     commodity = derive_commodity(portfolio)
@@ -162,4 +184,5 @@ def build_rye_data(client, df_portfolio, invoices_by_mpan, market):
         "portfolio": portfolio,
         "savings": savings,
         "market": market,
+        "profiles": parse_profiles(df_profiles),
     }
