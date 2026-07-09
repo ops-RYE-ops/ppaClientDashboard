@@ -128,7 +128,7 @@
   .tabpane[hidden]{display:none}
   /* charts */
   .chartcard{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:20px}
-  #pchart,#ychart,#gchart{width:100%;height:auto;display:block}
+  #pchart,#ychart,#gchart,.profchart{width:100%;height:auto;display:block}
   .axlabel{font-family:var(--mono);font-size:10px;fill:var(--t3)}
   .gridln{stroke:var(--border);stroke-dasharray:2 3}
   .mk{font-family:var(--mono);font-size:11px;font-weight:500}
@@ -361,7 +361,38 @@ document.getElementById('sites').innerHTML = [...DATA].sort((a,b)=>b.annual-a.an
         <div class="l" style="margin-top:6px">R ${d.r}% · A ${d.a}% · G ${d.g}%</div>
       </div>
     </div>
+    ${(RYE.profiles && RYE.profiles[d.id]) ? `
+    <div style="margin-top:16px;border-top:1px solid var(--border);padding-top:14px">
+      <div class="label" style="margin-bottom:6px">Average weekday load · band overlay</div>
+      <svg class="profchart" id="prof_${d.id}" viewBox="0 0 900 132"></svg>
+    </div>` : ''}
   </div>`).join('');
+
+// ---- per-site weekday load profile with DUoS band zones behind it ----
+if (RYE.profiles) {
+  [...DATA].forEach(d => { if (RYE.profiles[d.id]) drawProfile('prof_' + d.id, RYE.profiles[d.id]); });
+}
+function drawProfile(id, arr){
+  const svg = document.getElementById(id); if(!svg) return;
+  const W=900,H=132,padL=34,padR=12,padT=10,padB=20,n=48;
+  const plotW=W-padL-padR, plotH=H-padT-padB;
+  const edge=k=>padL+k*plotW/n, cx=k=>edge(k)+plotW/n/2;
+  const mx=Math.max(...arr.map(p=>p.kwh||0),0.0001);
+  const Y=v=>padT+(1-v/mx)*plotH;
+  const fill={Red:'rgba(238,0,0,0.13)',Amber:'rgba(245,166,35,0.12)',Green:'rgba(12,206,107,0.09)'};
+  let s='', i=0;
+  while(i<n){ let j=i; while(j+1<n && arr[j+1].band===arr[i].band) j++;
+    s+=`<rect x="${edge(i)}" y="${padT}" width="${edge(j+1)-edge(i)}" height="${plotH}" fill="${fill[arr[i].band]||fill.Green}"/>`;
+    i=j+1; }
+  let area=`M ${cx(0)} ${H-padB}`, line='';
+  arr.forEach((p,k)=>{ const y=Y(p.kwh||0); area+=` L ${cx(k)} ${y}`; line+=(k?' L ':'M ')+cx(k)+' '+y; });
+  area+=` L ${cx(n-1)} ${H-padB} Z`;
+  s+=`<path d="${area}" fill="${C.blue}" opacity="0.14"/>`;
+  s+=`<path d="${line}" fill="none" stroke="${C.blue}" stroke-width="2" stroke-linejoin="round"/>`;
+  [0,12,24,36,48].forEach(k=>{ const hh=k/2, lab=(hh<10?'0'+hh:hh)+':00';
+    s+=`<text x="${edge(Math.min(k,n))}" y="${H-6}" text-anchor="middle" style="font-family:var(--rye-mono,monospace);font-size:9px;fill:#7a7a7a">${lab}</text>`; });
+  svg.innerHTML=s;
+}
 
 // ---- structures benchmark table ----
 const st = document.getElementById('structures');

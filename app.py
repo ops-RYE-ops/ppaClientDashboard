@@ -80,6 +80,11 @@ if csv_up is not None:
     port_df = pd.read_csv(csv_up)
     st.dataframe(port_df, use_container_width=True, hide_index=True)
 
+st.caption("Optional: portfolio_profiles.csv (adds the average-weekday load "
+           "chart with band overlay to each site).")
+prof_up = st.file_uploader("portfolio_profiles.csv", type=["csv"], key="profcsv")
+prof_df = pd.read_csv(prof_up) if prof_up is not None else None
+
 # ----------------------------------------------------------------------
 # Step 2 — invoices -> Claude extraction
 # ----------------------------------------------------------------------
@@ -125,7 +130,7 @@ if port_df is None:
     st.info("Upload the modeller CSV to enable generation.")
 else:
     if st.button("Generate dashboard", type="primary"):
-        rye = compute.build_rye_data(client, port_df, inv_by_mpan, market)
+        rye = compute.build_rye_data(client, port_df, inv_by_mpan, market, prof_df)
         html = builder.build_html(rye)
         if not rye["savings"]:
             st.info("No matched invoices — dashboard built without the savings tab data "
