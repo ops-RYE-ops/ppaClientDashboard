@@ -5,19 +5,31 @@ Invoices are non-standard, so we let the model do the *reading* — but only the
 reading. It returns values against a FIXED schema (verbatim, null where absent,
 never invented). All arithmetic happens later in compute.py.
 
-Returns a dict per invoice plus a list of validation warnings so obvious
-mis-reads surface loudly for the human review step.
+Token efficiency: we send the *text* of just the first couple of pages (the data
+lives there; the rest is T&C boilerplate). That drops each request from several
+thousand tokens to a few hundred, so a whole client's invoices go through in one
+run without tripping rate limits. If a bill is a scan with no text layer, we fall
+back to sending those pages as a (trimmed) PDF. Rate-limit errors are retried
+with backoff.
 """
 
 import base64
+import io
 import json
 import re
+import time
 
 import anthropic
 
-# Adjust to whichever model your key has access to. Sonnet is a good
-# accuracy/cost balance for document extraction; Haiku is cheaper.
-MODEL = "claude-sonnet-5"
+try:
+    import pypdf
+except ImportError:                     # pragma: no cover
+    pypdf = None
+
+# Haiku: cheaper and a higher tokens-per-minute limit than Sonnet, and plenty
+# accurate for structured invoice reading. Override in the app sidebar if needed.
+MODEL = "claude-haiku-4-5-20251001"
+MAX_PAGES = 2                           # invoice data is on the first pages
 
 FIELDS = [
     "mpan", "supplier", "tariff_name", "period_start", "period_end", "days",
@@ -36,7 +48,7 @@ SYSTEM = (
 
 PROMPT = (
     "Extract these fields as a single JSON object (use null if absent):\n"
-    + json.dumps(FIELDS, indent=0)
+    + json.dumps(FIELDS)
     + "\n\nNotes:\n"
     "- mpan: the 13-digit supply number (the bottom row of the S-number block).\n"
     "- day/night: if the bill has a single unit rate, put it in single_kwh / "
@@ -48,8 +60,46 @@ PROMPT = (
 )
 
 
+def _first_pages_text(pdf_bytes, max_pages=MAX_PAGES):
+    if pypdf is None:
+        return ""
+    try:
+        r = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        return "\n".join((p.extract_text() or "") for p in r.pages[:max_pages]).strip()
+    except Exception:
+        return ""
+
+
+def _first_pages_pdf(pdf_bytes, max_pages=MAX_PAGES):
+    """Trim to the first pages so even the scan fallback stays cheap."""
+    if pypdf is None:
+        return pdf_bytes
+    try:
+        r = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        w = pypdf.PdfWriter()
+        for p in r.pages[:max_pages]:
+            w.add_page(p)
+        buf = io.BytesIO()
+        w.write(buf)
+        return buf.getvalue()
+    except Exception:
+        return pdf_bytes
+
+
+def _call(client, model, content, retries=4):
+    """messages.create with backoff on rate-limit / transient errors."""
+    for attempt in range(retries):
+        try:
+            return client.messages.create(model=model, max_tokens=1500,
+                                          system=SYSTEM,
+                                          messages=[{"role": "user", "content": content}])
+        except (anthropic.RateLimitError, anthropic.APIStatusError):
+            if attempt == retries - 1:
+                raise
+            time.sleep(20 * (attempt + 1))      # 20s, 40s, 60s
+
+
 def _plausible(inv):
-    """Cheap sanity checks — flag values that look like mis-reads."""
     w = []
     def rng(k, lo, hi, unit=""):
         v = inv.get(k)
@@ -65,19 +115,23 @@ def _plausible(inv):
 
 
 def extract_invoice(pdf_bytes, api_key, model=MODEL, filename=""):
-    """Send one invoice PDF to Claude, return (data_dict, warnings)."""
+    """Send one invoice to Claude (as text where possible), return (data, warnings)."""
     client = anthropic.Anthropic(api_key=api_key)
-    b64 = base64.standard_b64encode(pdf_bytes).decode("ascii")
-    msg = client.messages.create(
-        model=model, max_tokens=1500, system=SYSTEM,
-        messages=[{"role": "user", "content": [
+
+    text = _first_pages_text(pdf_bytes)
+    if len(text) >= 200:                                   # has a real text layer
+        content = [{"type": "text", "text": PROMPT + "\n\nINVOICE TEXT:\n" + text}]
+    else:                                                   # scan — send trimmed PDF
+        b64 = base64.standard_b64encode(_first_pages_pdf(pdf_bytes)).decode("ascii")
+        content = [
             {"type": "document",
              "source": {"type": "base64", "media_type": "application/pdf", "data": b64}},
             {"type": "text", "text": PROMPT},
-        ]}],
-    )
-    text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
-    m = re.search(r"\{.*\}", text, re.S)          # strip any stray prose/fences
+        ]
+
+    msg = _call(client, model, content)
+    out = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+    m = re.search(r"\{.*\}", out, re.S)
     if not m:
         return {"_source": filename, "_error": "no JSON returned"}, ["model returned no JSON"]
     try:
@@ -85,8 +139,8 @@ def extract_invoice(pdf_bytes, api_key, model=MODEL, filename=""):
     except json.JSONDecodeError as e:
         return {"_source": filename, "_error": str(e)}, [f"bad JSON: {e}"]
 
-    data = {k: data.get(k) for k in FIELDS}       # keep only known fields
+    data = {k: data.get(k) for k in FIELDS}
     if data.get("mpan") is not None:
-        data["mpan"] = re.sub(r"\D", "", str(data["mpan"]))   # digits only
+        data["mpan"] = re.sub(r"\D", "", str(data["mpan"]))
     data["_source"] = filename
     return data, _plausible(data)

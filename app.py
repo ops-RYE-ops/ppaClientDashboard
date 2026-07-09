@@ -47,7 +47,8 @@ with st.sidebar:
     st.markdown("### Setup")
     client = st.text_input("Client name", value="Client")
     model = st.text_input("Claude model", value=MODEL,
-                          help="Whichever model your API key can use.")
+                          help="Whichever model your API key can use. Haiku is "
+                               "cheaper and has a higher rate limit.")
     if not API_KEY:
         st.warning("No ANTHROPIC_API_KEY in secrets — invoice extraction disabled. "
                    "Add it to .streamlit/secrets.toml (local) or the Streamlit Cloud "
@@ -89,7 +90,8 @@ prof_df = pd.read_csv(prof_up) if prof_up is not None else None
 # Step 2 — invoices -> Claude extraction
 # ----------------------------------------------------------------------
 st.markdown("### 2 · Invoices (optional — for the savings tab)")
-st.caption("Drop supplier PDF invoices. Claude reads them; you review before anything is used.")
+st.caption("Drop supplier PDF invoices — multiple per site is fine, they're "
+           "combined. Claude reads them; you review before anything is used.")
 inv_files = st.file_uploader("Invoice PDFs", type=["pdf"], accept_multiple_files=True, key="inv")
 
 if "invoices" not in st.session_state:
@@ -117,10 +119,17 @@ if st.session_state.invoices:
     cols = FIELDS + ["_source"]
     inv_df = pd.DataFrame([{c: r.get(c) for c in cols} for r in st.session_state.invoices])
     edited = st.data_editor(inv_df, use_container_width=True, hide_index=True, key="inv_edit")
+
+    # Group by MPAN, then merge multiple invoices per site (sums kWh, keeps rates)
+    groups = {}
     for _, r in edited.iterrows():
         mpan = str(r.get("mpan") or "").strip()
         if mpan and mpan.lower() != "nan":
-            inv_by_mpan[mpan] = r.to_dict()
+            groups.setdefault(mpan, []).append(r.to_dict())
+    for mpan, rws in groups.items():
+        inv_by_mpan[mpan] = compute.merge_invoices(rws)
+        if len(rws) > 1:
+            st.caption(f"↳ {mpan}: combined {len(rws)} invoices for a fuller day/night split.")
 
 # ----------------------------------------------------------------------
 # Step 4 — generate
