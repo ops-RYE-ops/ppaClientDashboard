@@ -5,17 +5,10 @@ The LLM is used ONLY to read invoices (see invoice_extract.py). Every number
 that ends up in front of a client is computed here, in plain Python, so nothing
 is ever invented. Mirrors the modeller's philosophy: extract with AI, calculate
 with code.
-
-Two jobs:
-  parse_portfolio(df)  -> the per-site rows from the PPA modeller's
-                          portfolio_comparison.csv, mapped to the dashboard schema.
-  build_savings(...)   -> current-vs-RYE savings, using actual invoices where we
-                          have them and a standardised incumbent rate where we don't.
 """
 
 import statistics
 
-# ---- assumptions (documented, not magic) --------------------------------
 CCL_NOTE = "CCL and VAT are excluded from both sides (CCL is a tax payable under any supplier; VAT is recoverable)."
 
 
@@ -38,8 +31,7 @@ def _split_name(site_name):
 
 
 def parse_portfolio(df):
-    """Map the modeller's portfolio_comparison.csv into the dashboard's
-    portfolio schema. Column names follow the modeller output."""
+    """Map the modeller's portfolio_comparison.csv into the dashboard schema."""
     rows = []
     for _, r in df.iterrows():
         name, city = _split_name(r.get("site_name"))
@@ -66,10 +58,37 @@ def parse_portfolio(df):
 
 
 def derive_commodity(portfolio):
-    """The commodity block = est_unit - fixed_Flat (verified constant in the
-    modeller). Derived from the data, not hardcoded; falls back to 7.5."""
+    """Commodity block = est_unit - fixed_Flat (verified constant). Falls back to 7.5."""
     diffs = [p["unit"] - p["fixed"] for p in portfolio if p["unit"] and p["fixed"]]
     return round(statistics.median(diffs), 3) if diffs else 7.5
+
+
+def merge_invoices(rows):
+    """Combine several invoices for the SAME site into one. Sums the kWh (so the
+    day/night split reflects all the months we have, not just one), and takes the
+    median of each fixed rate (robust to a single mis-read). Rates are contract
+    values that don't change month to month, so the median just confirms them."""
+    if not rows:
+        return {}
+    if len(rows) == 1:
+        return rows[0]
+
+    def total(key):
+        return sum((_num(r.get(key), 0) or 0) for r in rows)
+
+    def median(key):
+        vals = [_num(r.get(key)) for r in rows]
+        vals = [v for v in vals if v is not None]
+        return statistics.median(vals) if vals else None
+
+    out = dict(rows[0])
+    for k in ("day_kwh", "night_kwh", "single_kwh", "total_consumption_kwh"):
+        out[k] = total(k)
+    for k in ("day_rate_p", "night_rate_p", "single_rate_p", "standing_p_day",
+              "capacity_kva", "capacity_rate_p_kva_day", "ccl_p_kwh"):
+        out[k] = median(k)
+    out["_n_invoices"] = len(rows)
+    return out
 
 
 def _current_annual(inv, eac):
@@ -98,9 +117,8 @@ def _current_annual(inv, eac):
 
 
 def build_savings(portfolio, invoices_by_mpan, commodity):
-    """Build the savings rows. Actual invoice where we have one; standardised
-    incumbent non-comm (EAC-weighted from the invoiced sites) where we don't.
-    Returns [] if we have zero invoices to standardise from."""
+    """Actual invoice where we have one; standardised incumbent non-comm
+    (EAC-weighted from the invoiced sites) where we don't. [] if no invoices."""
     actual = []
     for p in portfolio:
         inv = invoices_by_mpan.get(p["id"])
@@ -110,9 +128,8 @@ def build_savings(portfolio, invoices_by_mpan, commodity):
         actual.append((p, inv, annual, allin))
 
     if not actual:
-        return []   # nothing to compare against yet
+        return []
 
-    # standardised incumbent non-commodity, EAC-weighted across invoiced sites
     tot_eac = sum(p["eac"] for p, *_ in actual)
     std_noncomm = sum(p["eac"] * (allin - commodity) for p, _i, _a, allin in actual) / tot_eac
     std_allin = commodity + std_noncomm
@@ -152,9 +169,7 @@ def build_savings(portfolio, invoices_by_mpan, commodity):
 
 
 def parse_profiles(df):
-    """portfolio_profiles.csv -> {site_id: [{hhmm, kwh, band} x48]} sorted by slot.
-    The band travels with the data (set from the modeller's DUoS windows), so the
-    dashboard never needs to know any rate rules itself."""
+    """portfolio_profiles.csv -> {site_id: [{slot, hhmm, kwh, band} x48]} sorted by slot."""
     if df is None:
         return {}
     prof = {}
