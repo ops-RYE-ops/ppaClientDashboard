@@ -42,6 +42,14 @@ FIELDS = [
     "ccl_p_kwh", "total_consumption_kwh", "total_excl_vat_gbp",
 ]
 
+# Fields that must be numbers. The model sometimes returns "19.74p" or "£16,813.42"
+# as strings; we coerce these to floats so nothing downstream mis-handles them.
+NUMERIC_FIELDS = [
+    "days", "day_kwh", "day_rate_p", "night_kwh", "night_rate_p",
+    "single_kwh", "single_rate_p", "standing_p_day", "capacity_kva",
+    "capacity_rate_p_kva_day", "ccl_p_kwh", "total_consumption_kwh", "total_excl_vat_gbp",
+]
+
 SYSTEM = (
     "You are an assistant that extracts data from UK commercial electricity "
     "invoices. Extract values EXACTLY as printed. Do not calculate, infer or "
@@ -53,6 +61,8 @@ PROMPT = (
     "Extract these fields as a single JSON object (use null if absent):\n"
     + json.dumps(FIELDS)
     + "\n\nNotes:\n"
+    "- Return every numeric field as a plain JSON number, no units or currency "
+    "symbols (19.74, not \"19.74p\").\n"
     "- mpan: the 13-digit supply number (the bottom row of the S-number block).\n"
     "- The unit rates may appear anywhere in the invoice, including later pages — "
     "read the whole thing.\n"
@@ -63,6 +73,22 @@ PROMPT = (
     "- total_excl_vat_gbp: 'Charges excluding VAT'.\n"
     "Return JSON only, no prose."
 )
+
+
+def _to_number(v):
+    """Best-effort convert a value to float. '19.74p' -> 19.74, '£16,813.42' ->
+    16813.42, 19.74 -> 19.74, None/'' -> None. Never raises."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = re.sub(r"[^0-9.\-]", "", str(v))
+    if s in ("", "-", ".", "-.", "--"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
 
 
 def _invoice_text(pdf_bytes):
@@ -109,11 +135,17 @@ def _call(client, model, content, retries=4):
 
 
 def _plausible(inv):
+    """Cheap sanity checks. inv values are already coerced to numbers, but the
+    range test stays defensive so a stray string can never crash the app."""
     w = []
+
     def rng(k, lo, hi, unit=""):
-        v = inv.get(k)
-        if v is not None and not (lo <= v <= hi):
+        v = _to_number(inv.get(k))
+        if v is None:
+            return
+        if not (lo <= v <= hi):
             w.append(f"{k}={v}{unit} outside expected {lo}-{hi}{unit}")
+
     rng("day_rate_p", 3, 60, "p"); rng("night_rate_p", 3, 60, "p")
     rng("single_rate_p", 3, 60, "p")
     rng("standing_p_day", 0, 100000, "p")
@@ -151,6 +183,9 @@ def extract_invoice(pdf_bytes, api_key, model=MODEL, filename=""):
         return {"_source": filename, "_error": str(e)}, [f"bad JSON: {e}"]
 
     data = {k: data.get(k) for k in FIELDS}
+    # coerce numeric fields ("19.74p" -> 19.74) so validation and compute are safe
+    for k in NUMERIC_FIELDS:
+        data[k] = _to_number(data.get(k))
     if data.get("mpan") is not None:
         data["mpan"] = re.sub(r"\D", "", str(data["mpan"]))
     data["_source"] = filename
