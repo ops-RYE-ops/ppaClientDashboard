@@ -47,7 +47,9 @@ def parse_portfolio(df):
             "days": int(_num(r.get("days"), 0) or 0),
             "eac": _num(r.get("eac_kWh"), 0),
             "unit": _num(r.get("est_unit_p_kWh"), 0),
-            "annual": _num(r.get("est_annual_cost_£"), 0),
+            # Modeller emits `est_annual_cost_gbp`; keep the old `est_annual_cost_£`
+            # header as a fallback so pre-rename exports still parse.
+            "annual": _num(r.get("est_annual_cost_gbp", r.get("est_annual_cost_£")), 0),
             "r": _num(r.get("red_%"), 0), "a": _num(r.get("amber_%"), 0), "g": _num(r.get("green_%"), 0),
             "fixed": _num(r.get("fixed_Flat"), 0),
             "twoPeak": _num(r.get("two_Peak"), 0), "twoOff": _num(r.get("two_Off"), 0),
